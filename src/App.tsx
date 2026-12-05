@@ -8,9 +8,10 @@ import { supabase } from './supabaseClient';
 import ParentPortal from './ParentPortal';
 import {
   ParentPhoneCell, ParentPhoneImportPanel, ParentMessagesTab, ToastStack,
-  useToasts, useParentUnreadCount, buildViolationMessage, buildRecordsSummaryMessage, openZaloWithMessage,
+  useToasts, useParentUnreadCount,
   PARENT_PORTAL_URL, copyText,
 } from './parentFeatures';
+import { ZaloParentNoticeModal } from './zaloParentNotice';
 import { ViolationMultiplierForm, ViolationCatalogEditor } from './violationEntry';
 import { NeoDashboardNav, goTo, type NavGroup } from './dashboardNav';
 
@@ -2910,43 +2911,19 @@ function TeacherDashboard({ teacher }: { teacher: Teacher }) {
     if (error) alert('Lỗi cập nhật trạng thái báo phụ huynh: ' + error.message + '\n(Cô đã chạy file SQL cập nhật Zalo chưa?)');
   };
 
-  // 1 click: copy nội dung → toast → mở Zalo phụ huynh → đánh dấu "Đã báo PH"
-  const handleSendZaloParent = (r: StudentRecord) => {
-    const st = students.find(s => s.id === r.student_id);
-    if (!st) return;
-    if (!st.parent_phone) {
-      alert(`Em ${st.full_name} chưa có SĐT phụ huynh. Cô vào "Danh Sách Học Sinh" để thêm (bấm vào ô SĐT Phụ Huynh).`);
-      return;
-    }
-    const message = buildViolationMessage({
-      studentName: st.full_name,
-      date: r.record_date || (r.created_at ? r.created_at.slice(0, 10) : null),
-      content: r.content,
-      points: Number(r.points),
-      studentCode: st.code,
-      classCode: teacher.class_code,
-      type: r.type,
-    });
-    openZaloWithMessage(st.parent_phone, message, (title, body) => pushToast({ tone: 'emerald', title, body }));
-    handleSetParentNotified(r.id, true);
-  };
-
-  // Gửi Zalo TỔNG HỢP mọi ghi nhận của 1 HS trong tuần (tái phạm nhiều lần → 1 tin)
-  const handleSendZaloSummary = (studentId: string, week: number) => {
-    const st = students.find(s => s.id === studentId);
-    if (!st) return;
-    if (!st.parent_phone) {
-      alert(`Em ${st.full_name} chưa có SĐT phụ huynh. Cô vào "Danh Sách Học Sinh" để thêm.`);
-      return;
-    }
-    const recs = studentRecords.filter(r => r.student_id === studentId && Number(r.week_number) === week);
-    if (recs.length === 0) { alert(`Em ${st.full_name} chưa có ghi nhận nào trong tuần ${week}.`); return; }
-    const message = buildRecordsSummaryMessage({
-      studentName: st.full_name, studentCode: st.code, classCode: teacher.class_code,
-      periodLabel: `tuần ${week}`, records: recs,
-    });
-    openZaloWithMessage(st.parent_phone, message, (title, body) => pushToast({ tone: 'emerald', title, body }));
-    recs.filter(r => r.type === 'violation' && !r.parent_notified_at).forEach(r => handleSetParentNotified(r.id, true));
+  // "Nhắn Zalo gửi phụ huynh": mở hộp thoại tổng hợp vi phạm của ĐÚNG học sinh đó
+  // (lọc theo student_id, so sánh dạng chuỗi) — dùng chung cho mọi nút Zalo.
+  const [zaloStudentId, setZaloStudentId] = useState<string | null>(null);
+  const zaloStudent = zaloStudentId ? students.find(s => String(s.id) === zaloStudentId) || null : null;
+  const openZaloNotice = (studentId: string) => setZaloStudentId(String(studentId));
+  const handleSendZaloParent = (r: StudentRecord) => openZaloNotice(r.student_id);
+  const handleSendZaloSummary = (studentId: string) => openZaloNotice(studentId);
+  const handleZaloSent = (recordIds: string[]) => {
+    const ids = new Set(recordIds.map(String));
+    studentRecords
+      .filter(r => ids.has(String(r.id)) && r.type === 'violation' && !r.parent_notified_at)
+      .forEach(r => handleSetParentNotified(r.id, true));
+    pushToast({ tone: 'emerald', title: 'Đã sao chép nội dung, đang mở Zalo...', body: 'Trong khung chat Zalo, chạm giữ ô nhập → Dán (hoặc Ctrl+V) rồi Gửi.' });
   };
 
   // GVCN duyệt / sửa / xóa bản ghi Lớp trưởng, Tổ trưởng nhập
@@ -3579,6 +3556,16 @@ function TeacherDashboard({ teacher }: { teacher: Teacher }) {
     <div style={{ background: '#F3F5F8', minHeight: '100vh' }}>
     <div className="p-4 sm:p-6 max-w-7xl mx-auto space-y-6 text-xs font-sans">
       <ToastStack toasts={toasts} onDismiss={dismissToast} />
+      {zaloStudent && (
+        <ZaloParentNoticeModal
+          student={zaloStudent}
+          records={studentRecords}
+          teacher={teacher}
+          onClose={() => setZaloStudentId(null)}
+          onSent={handleZaloSent}
+          onEditRecord={(id) => { const r = studentRecords.find(x => String(x.id) === String(id)); if (r) handleTeacherEditRecord(r); }}
+        />
+      )}
 
       <div className="flex justify-between items-end flex-wrap gap-2">
         <div>
@@ -3686,7 +3673,10 @@ function TeacherDashboard({ teacher }: { teacher: Teacher }) {
                         <span className="text-slate-400 italic">Chưa nộp</span>
                       )}
                     </td>
-                    <td className="p-3 text-center space-x-1">
+                    <td className="p-3 text-center space-x-1 whitespace-nowrap">
+                      <button onClick={() => openZaloNotice(s.id)} title="Tổng hợp vi phạm từ đầu năm & nhắn Zalo phụ huynh" className="bg-sky-50 text-sky-700 border border-sky-200 px-2.5 py-1 rounded-lg font-bold hover:bg-sky-100">
+                        📲 Vi phạm / Zalo PH
+                      </button>
                       <button onClick={() => handleOpenEditStudent(s)} className="bg-indigo-50 text-indigo-700 border border-indigo-200 px-2.5 py-1 rounded-lg font-bold hover:bg-indigo-100">
                         ✏️ Sửa
                       </button>
@@ -4008,12 +3998,12 @@ function TeacherDashboard({ teacher }: { teacher: Teacher }) {
                     <th className="p-2 border-r text-center">Tổng Trừ</th>
                     <th className="p-2 border-r text-center">Tổng Cộng</th>
                     <th className="p-2 border-r text-center">Điểm Hiện Tại</th>
-                    <th className="p-2 text-center">Zalo PH (tuần {currentWeek})</th>
+                    <th className="p-2 text-center">Zalo PH (tổng hợp từ đầu năm)</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y">
                   {students.map(s => {
-                    const recs = studentRecords.filter(r => r.student_id === s.id);
+                    const recs = studentRecords.filter(r => String(r.student_id) === String(s.id));
                     const ded = recs.filter(r => r.type === 'violation').reduce((sum, r) => sum + Number(r.points), 0);
                     const bonus = recs.filter(r => r.type === 'commendation').reduce((sum, r) => sum + Number(r.points), 0);
                     return (
@@ -4025,11 +4015,10 @@ function TeacherDashboard({ teacher }: { teacher: Teacher }) {
                         <td className="p-2 border-r text-center text-emerald-600 font-bold">+{bonus}</td>
                         <td className="p-2 border-r text-center font-black text-indigo-700">{100 - ded + bonus}</td>
                         <td className="p-2 text-center">
-                          {recs.some(r => Number(r.week_number) === currentWeek) ? (
+                          {recs.some(r => r.type === 'violation') ? (
                             <button
-                              onClick={() => handleSendZaloSummary(s.id, currentWeek)}
-                              disabled={!s.parent_phone}
-                              title={s.parent_phone ? `Gửi tổng hợp tuần ${currentWeek} qua Zalo ${s.parent_phone}` : 'Chưa có SĐT phụ huynh'}
+                              onClick={() => handleSendZaloSummary(s.id)}
+                              title={s.parent_phone ? `Tổng hợp vi phạm từ đầu năm, gửi Zalo ${s.parent_phone}` : 'Chưa có SĐT phụ huynh — bấm để xem tổng hợp'}
                               className={`px-2 py-1 rounded-lg font-bold text-[10px] text-white ${s.parent_phone ? 'bg-sky-600 hover:bg-sky-700' : 'bg-slate-300 cursor-not-allowed'}`}
                             >
                               Nhắn Zalo PH
@@ -4101,7 +4090,7 @@ function TeacherDashboard({ teacher }: { teacher: Teacher }) {
       )}
 
       {activeTab === 'parent_messages' && (
-        <ParentMessagesTab teacher={teacher} students={students} />
+        <ParentMessagesTab teacher={teacher} students={students} onOpenZalo={openZaloNotice} />
       )}
 
       {activeTab === 'discipline' && (

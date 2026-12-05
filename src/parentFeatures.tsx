@@ -673,9 +673,12 @@ export function useParentUnreadCount(
 export function ParentMessagesTab({
   teacher,
   students,
+  onOpenZalo,
 }: {
   teacher: { id: string; full_name: string };
   students: ParentLinkStudent[];
+  /** Mở hộp thoại "Nhắn Zalo gửi phụ huynh" (tổng hợp vi phạm của đúng em đang chọn) */
+  onOpenZalo?: (studentId: string) => void;
 }) {
   const [messages, setMessages] = useState<ParentMessage[]>([]);
   const [loading, setLoading] = useState(true);
@@ -848,6 +851,7 @@ export function ParentMessagesTab({
                 <button
                   type="button"
                   onClick={() => {
+                    if (onOpenZalo) { onOpenZalo(selectedStudent.id); return; }
                     const lastTeacherMsg = [...threadMessages].reverse().find(m => m.sender_role === 'teacher');
                     const text = reply.trim() || lastTeacherMsg?.content || `Chào anh/chị, em là GVCN của em ${selectedStudent.full_name}.`;
                     openZaloWithMessage(selectedStudent.parent_phone || '', text, (title, body) => pushChatToast({ tone: 'emerald', title, body }));

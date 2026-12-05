@@ -5,6 +5,14 @@ import {
   ShieldAlert, Trophy, Bell, AlertCircle, RefreshCw, BookOpen, FileText, PlusCircle
 } from 'lucide-react';
 import { supabase } from './supabaseClient';
+import ParentPortal from './ParentPortal';
+import {
+  ParentPhoneCell, ParentPhoneImportPanel, ParentMessagesTab, ToastStack,
+  useToasts, useParentUnreadCount, buildViolationMessage, buildRecordsSummaryMessage, openZaloWithMessage,
+  PARENT_PORTAL_URL, copyText,
+} from './parentFeatures';
+import { ViolationMultiplierForm, ViolationCatalogEditor } from './violationEntry';
+import { NeoDashboardNav, goTo, type NavGroup } from './dashboardNav';
 
 // ==================== INTERFACES ====================
 interface Teacher {
@@ -29,6 +37,8 @@ interface Student {
   group_number?: number;
   survey_completed?: boolean;
   survey_info?: any;
+  parent_name?: string | null;
+  parent_phone?: string | null;
 }
 
 interface FeeItem {
@@ -68,6 +78,7 @@ interface StudentRecord {
   created_at?: string;
   recorded_by?: string | null;     // người nhập (Tổ trưởng...) — trống = Lớp trưởng
   recorded_by_id?: string | null;
+  parent_notified_at?: string | null;
 }
 
 type ViewType =
@@ -476,7 +487,17 @@ const computeOralSummary = (
   };
 };
 
+// Trang /phu-huynh dành riêng cho phụ huynh (không đăng nhập tài khoản).
+// Cần rewrite SPA trong vercel.json để mở thẳng đường dẫn này không bị 404.
 export default function App() {
+  const path = window.location.pathname.replace(/\/+$/, '').toLowerCase();
+  if (path === '/phu-huynh' || window.location.hash.toLowerCase().startsWith('#/phu-huynh')) {
+    return <ParentPortal />;
+  }
+  return <MainApp />;
+}
+
+function MainApp() {
   const [currentView, setCurrentView] = useState<ViewType>('login');
 
   const [teachers, setTeachers] = useState<Teacher[]>([]);
@@ -1719,7 +1740,7 @@ function ClassLeaderPortal({ student, onSwitchToStudentView }: { student: Studen
   };
 
   return (
-    <div className="max-w-5xl mx-auto p-6 space-y-6 text-xs font-sans">
+    <div className="max-w-5xl mx-auto p-3 sm:p-6 space-y-6 text-xs font-sans">
       <div className="bg-indigo-800 text-white p-5 rounded-2xl shadow-lg flex justify-between items-center flex-wrap gap-3">
         <div>
           <span className="bg-indigo-600 border border-indigo-400 px-2.5 py-1 rounded text-[11px] font-bold uppercase">LỚP TRƯỞNG PORTAL</span>
@@ -1730,10 +1751,20 @@ function ClassLeaderPortal({ student, onSwitchToStudentView }: { student: Studen
         </button>
       </div>
 
+      <ViolationMultiplierForm
+        students={classStudents}
+        records={[]}
+        mode="class_leader"
+        studentAuth={{ id: student.id, password: student.password }}
+        teacherId={student.teacher_id}
+        defaultWeek={weekNumber}
+        onSaved={() => {}}
+      />
+
       <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
         <div className="bg-white p-5 rounded-2xl border shadow-sm space-y-4">
           <h2 className="text-sm font-bold text-slate-800 flex items-center gap-2 border-b pb-2">
-            <PlusCircle className="w-4 h-4 text-indigo-600" /> Nhập Vi Phạm / Khen Thưởng Cá Nhân
+            <PlusCircle className="w-4 h-4 text-indigo-600" /> Nhập Vi Phạm / Khen Thưởng Cá Nhân (theo Nội quy đầy đủ)
           </h2>
           <form onSubmit={handleAddIndividualRecord} className="space-y-3">
             <div className="grid grid-cols-2 gap-3">
@@ -2002,6 +2033,18 @@ function GroupLeaderPortal({ student, onSwitchToStudentView }: { student: Studen
           </button>
         </div>
       </div>
+
+      {!loadError && members.length > 0 && (
+        <ViolationMultiplierForm
+          students={members}
+          records={records}
+          mode="group_leader"
+          studentAuth={{ id: student.id, password: student.password }}
+          teacherId={student.teacher_id}
+          defaultWeek={weekNumber}
+          onSaved={() => fetchData()}
+        />
+      )}
 
       {loading && members.length === 0 ? (
         <p className="text-slate-500 italic">Đang tải danh sách Tổ...</p>
@@ -2773,7 +2816,7 @@ function FundLedgerTable({ rows, feeItems, onDelete }: {
 
 // ==================== 5. BẢNG ĐIỀU KHIỂN GIÁO VIÊN CHỦ NHIỆM ====================
 function TeacherDashboard({ teacher }: { teacher: Teacher }) {
-  const [activeTab, setActiveTab] = useState<'students' | 'fees' | 'announcements' | 'reports' | 'groups' | 'rules' | 'oral'>('students');
+  const [activeTab, setActiveTab] = useState<'students' | 'fees' | 'announcements' | 'reports' | 'groups' | 'rules' | 'oral' | 'parent_messages' | 'discipline'>('students');
   const [groupWeeklyScores, setGroupWeeklyScores] = useState<GroupWeeklyScore[]>([]);
   const [students, setStudents] = useState<Student[]>([]);
   const [feeItems, setFeeItems] = useState<FeeItem[]>([]);
@@ -2805,6 +2848,128 @@ function TeacherDashboard({ teacher }: { teacher: Teacher }) {
   const [annTitle, setAnnTitle] = useState('');
   const [annContent, setAnnContent] = useState('');
   const [annImportant, setAnnImportant] = useState(false);
+
+  // ==================== PHỤ HUYNH: TOAST, REALTIME, ZALO ====================
+  const { toasts, push: pushToast, dismiss: dismissToast } = useToasts();
+  const studentsRef = useRef<Student[]>([]);
+  useEffect(() => { studentsRef.current = students; }, [students]);
+
+  // Tin nhắn phụ huynh chưa đọc (chấm đỏ) + toast khi có tin mới
+  const unreadParentCount = useParentUnreadCount(teacher.id, (m) => {
+    const st = studentsRef.current.find(s => s.id === m.student_id);
+    pushToast({
+      tone: 'indigo',
+      title: `💬 Tin nhắn mới — PH em ${st?.full_name || ''}`,
+      body: `${m.sender_name}: ${m.content.slice(0, 140)}`,
+    });
+  });
+
+  // Realtime: Lớp trưởng / Tổ trưởng nhập vi phạm → cập nhật ngay
+  useEffect(() => {
+    const channel = supabase
+      .channel(`student-records-${teacher.id}`)
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'student_records', filter: `teacher_id=eq.${teacher.id}` },
+        (payload: any) => {
+          if (payload.eventType === 'INSERT') {
+            const r = payload.new as StudentRecord;
+            setStudentRecords(prev => (prev.some(x => x.id === r.id) ? prev : [r, ...prev]));
+            if (r.type === 'violation') {
+              const st = studentsRef.current.find(s => s.id === r.student_id);
+              pushToast({
+                tone: 'rose',
+                title: '⚠️ Vi phạm mới vừa được ghi nhận',
+                body: `${st?.full_name || 'Học sinh'}: ${r.content} (-${r.points} điểm). Vào "Nhật ký vi phạm" để gửi Zalo phụ huynh.`,
+              });
+            }
+          } else if (payload.eventType === 'UPDATE') {
+            const r = payload.new as StudentRecord;
+            setStudentRecords(prev => prev.map(x => (x.id === r.id ? { ...x, ...r } : x)));
+          } else if (payload.eventType === 'DELETE' && payload.old?.id) {
+            setStudentRecords(prev => prev.filter(x => x.id !== payload.old.id));
+          }
+        }
+      )
+      .subscribe();
+    return () => { supabase.removeChannel(channel); };
+  }, [teacher.id]);
+
+  // Vi phạm 7 ngày gần nhất chưa báo phụ huynh
+  const sevenDaysAgo = Date.now() - 7 * 24 * 60 * 60 * 1000;
+  const pendingParentNotices = studentRecords.filter(r => {
+    if (r.type !== 'violation' || r.parent_notified_at) return false;
+    const t = new Date(r.record_date || r.created_at || 0).getTime();
+    return t >= sevenDaysAgo;
+  });
+
+  const handleSetParentNotified = async (recordId: string, notified: boolean) => {
+    const value = notified ? new Date().toISOString() : null;
+    setStudentRecords(prev => prev.map(x => (x.id === recordId ? { ...x, parent_notified_at: value } : x)));
+    const { error } = await supabase.from('student_records').update({ parent_notified_at: value }).eq('id', recordId);
+    if (error) alert('Lỗi cập nhật trạng thái báo phụ huynh: ' + error.message + '\n(Cô đã chạy file SQL cập nhật Zalo chưa?)');
+  };
+
+  // 1 click: copy nội dung → toast → mở Zalo phụ huynh → đánh dấu "Đã báo PH"
+  const handleSendZaloParent = (r: StudentRecord) => {
+    const st = students.find(s => s.id === r.student_id);
+    if (!st) return;
+    if (!st.parent_phone) {
+      alert(`Em ${st.full_name} chưa có SĐT phụ huynh. Cô vào "Danh Sách Học Sinh" để thêm (bấm vào ô SĐT Phụ Huynh).`);
+      return;
+    }
+    const message = buildViolationMessage({
+      studentName: st.full_name,
+      date: r.record_date || (r.created_at ? r.created_at.slice(0, 10) : null),
+      content: r.content,
+      points: Number(r.points),
+      studentCode: st.code,
+      classCode: teacher.class_code,
+      type: r.type,
+    });
+    openZaloWithMessage(st.parent_phone, message, (title, body) => pushToast({ tone: 'emerald', title, body }));
+    handleSetParentNotified(r.id, true);
+  };
+
+  // Gửi Zalo TỔNG HỢP mọi ghi nhận của 1 HS trong tuần (tái phạm nhiều lần → 1 tin)
+  const handleSendZaloSummary = (studentId: string, week: number) => {
+    const st = students.find(s => s.id === studentId);
+    if (!st) return;
+    if (!st.parent_phone) {
+      alert(`Em ${st.full_name} chưa có SĐT phụ huynh. Cô vào "Danh Sách Học Sinh" để thêm.`);
+      return;
+    }
+    const recs = studentRecords.filter(r => r.student_id === studentId && Number(r.week_number) === week);
+    if (recs.length === 0) { alert(`Em ${st.full_name} chưa có ghi nhận nào trong tuần ${week}.`); return; }
+    const message = buildRecordsSummaryMessage({
+      studentName: st.full_name, studentCode: st.code, classCode: teacher.class_code,
+      periodLabel: `tuần ${week}`, records: recs,
+    });
+    openZaloWithMessage(st.parent_phone, message, (title, body) => pushToast({ tone: 'emerald', title, body }));
+    recs.filter(r => r.type === 'violation' && !r.parent_notified_at).forEach(r => handleSetParentNotified(r.id, true));
+  };
+
+  // GVCN duyệt / sửa / xóa bản ghi Lớp trưởng, Tổ trưởng nhập
+  const handleTeacherEditRecord = async (r: StudentRecord) => {
+    const newContent = prompt('Sửa nội dung ghi nhận:', r.content);
+    if (newContent === null) return;
+    const newPointsStr = prompt('Sửa tổng điểm (số dương):', String(r.points));
+    if (newPointsStr === null) return;
+    const newPoints = Math.abs(parseInt(newPointsStr, 10));
+    if (!newContent.trim() || !newPoints) { alert('Nội dung/điểm không hợp lệ.'); return; }
+    const { error } = await supabase.from('student_records').update({ content: newContent.trim(), points: newPoints }).eq('id', r.id);
+    if (error) { alert('Lỗi sửa: ' + error.message); return; }
+    setStudentRecords(prev => prev.map(x => (x.id === r.id ? { ...x, content: newContent.trim(), points: newPoints } : x)));
+  };
+
+  const handleTeacherDeleteRecord = async (r: StudentRecord) => {
+    if (!confirm(`Xóa ghi nhận "${r.content}" (${r.type === 'violation' ? '-' : '+'}${r.points}đ)?`)) return;
+    const { error } = await supabase.from('student_records').delete().eq('id', r.id);
+    if (error) { alert('Lỗi xóa: ' + error.message); return; }
+    setStudentRecords(prev => prev.filter(x => x.id !== r.id));
+  };
+
+  const currentWeek = studentRecords.reduce((m, r) => Math.max(m, Number(r.week_number) || 0), 0) || 1;
 
   useEffect(() => {
     fetchData();
@@ -3342,26 +3507,107 @@ function TeacherDashboard({ teacher }: { teacher: Teacher }) {
     }
   };
 
+  // ==================== ĐIỀU HƯỚNG TRANG CHỦ (NEO-BRUTALISM) ====================
+  type TabKey = typeof activeTab;
+  const TAB_LABELS: Record<TabKey, string> = {
+    students: 'Danh sách học sinh', groups: 'Phân chia Tổ & Ban cán sự', fees: 'Khoản thu & Quỹ lớp',
+    reports: 'Thi đua & Báo cáo', rules: 'Nội quy thi đua', oral: 'Điểm kiểm tra miệng',
+    announcements: 'Thông báo & Dặn dò', parent_messages: 'Tin nhắn phụ huynh', discipline: 'Nhập vi phạm × số lần',
+  };
+  const openTab = (tab: TabKey, anchor?: string) => () => goTo(() => {
+    setActiveTab(tab);
+    if (tab === 'oral') setOralTabOpened(true);
+  }, anchor);
+  const navGroups: NavGroup[] = [
+    {
+      key: 'students', title: 'Quản lý học sinh', icon: '👨‍🎓', items: [
+        { key: 'list', label: 'Danh sách học sinh', icon: '📋', keywords: 'hoc sinh ds lop excel mat khau', onSelect: openTab('students') },
+        { key: 'groups', label: 'Phân chia Tổ & Ban cán sự', icon: '🗂️', keywords: 'to ban can su lop truong to truong chuc vu', onSelect: openTab('groups') },
+        { key: 'oral', label: 'Điểm kiểm tra miệng', icon: '📝', keywords: 'diem mieng kiem tra', onSelect: openTab('oral') },
+        { key: 'exportst', label: 'Xuất Excel danh sách lớp', icon: '📤', keywords: 'xuat excel danh sach', onSelect: handleExportStudents },
+      ],
+    },
+    {
+      key: 'discipline', title: 'Thi đua – Kỷ luật', icon: '🏆', items: [
+        { key: 'entry', label: 'Nhập vi phạm × số lần', icon: '⚡', keywords: 'vi pham nhap loi phat he so lan tru diem', onSelect: openTab('discipline', 'violation-entry') },
+        { key: 'log', label: 'Nhật ký vi phạm (duyệt, sửa, xóa)', icon: '📒', keywords: 'vi pham nhat ky duyet sua xoa', badge: pendingParentNotices.length, onSelect: openTab('reports', 'records-log') },
+        { key: 'score', label: 'Bảng điểm rèn luyện', icon: '📈', keywords: 'thi dua diem ren luyen tong hop', onSelect: openTab('reports', 'conduct-table') },
+        { key: 'groupscore', label: 'Thi đua các Tổ theo tuần', icon: '🥇', keywords: 'thi dua to tuan', onSelect: openTab('reports', 'group-scores') },
+        { key: 'catalog', label: 'Danh mục lỗi & mức điểm', icon: '⚙️', keywords: 'cau hinh diem phat loi', onSelect: openTab('discipline', 'violation-catalog') },
+        { key: 'rules', label: 'Nội quy thi đua', icon: '📖', keywords: 'noi quy quy dinh', onSelect: openTab('rules') },
+      ],
+    },
+    {
+      key: 'parents', title: 'Kết nối Phụ huynh (Zalo)', icon: '💬', items: [
+        { key: 'msg', label: 'Tin nhắn phụ huynh', icon: '💬', keywords: 'zalo ph chat tin nhan phu huynh', badge: unreadParentCount, onSelect: openTab('parent_messages') },
+        { key: 'zalo', label: 'Gửi Zalo báo vi phạm', icon: '📲', keywords: 'zalo ph gui bao vi pham', badge: pendingParentNotices.length, onSelect: openTab('reports', 'records-log') },
+        { key: 'phone', label: 'Nhập SĐT phụ huynh', icon: '☎️', keywords: 'sdt so dien thoai phu huynh zalo ph', onSelect: openTab('students', 'parent-phone-import') },
+        {
+          key: 'portal', label: 'Copy link Cổng phụ huynh', icon: '🔗', keywords: 'cong phu huynh link zalo ph',
+          onSelect: () => {
+            const url = teacher.class_code ? `${PARENT_PORTAL_URL}?lop=${encodeURIComponent(teacher.class_code)}` : PARENT_PORTAL_URL;
+            copyText(url).then(ok => pushToast({ tone: 'emerald', title: ok ? 'Đã copy link Cổng phụ huynh' : 'Link Cổng phụ huynh', body: url }));
+          },
+        },
+      ],
+    },
+    {
+      key: 'fund', title: 'Thu chi – Quỹ lớp', icon: '💰', items: [
+        { key: 'fees', label: 'Khoản thu & Sổ quỹ lớp', icon: '💵', keywords: 'quy lop thu chi khoan thu', onSelect: openTab('fees') },
+        { key: 'unpaid', label: 'Danh sách chưa nộp', icon: '🧾', keywords: 'chua nop quy lop thu tien', onSelect: openTab('reports', 'unpaid-fees') },
+        { key: 'exportfee', label: 'Xuất Excel thu chi', icon: '📥', keywords: 'xuat excel quy lop', onSelect: handleExportFees },
+      ],
+    },
+    {
+      key: 'reports', title: 'Sổ chủ nhiệm – Báo cáo', icon: '📚', items: [
+        { key: 'ann', label: 'Thông báo & Dặn dò', icon: '📢', keywords: 'thong bao dan do bao cao tuan lop truong', onSelect: openTab('announcements') },
+        { key: 'report', label: 'Thi đua & Báo cáo', icon: '📊', keywords: 'bao cao so chu nhiem', onSelect: openTab('reports') },
+        { key: 'exportrec', label: 'Xuất Excel vi phạm', icon: '📥', keywords: 'xuat excel vi pham so chu nhiem', onSelect: handleExportRecords },
+        { key: 'word', label: 'Tải nội quy (Word)', icon: '📄', keywords: 'word noi quy tai ve', onSelect: downloadCompetitionRulesAsWord },
+      ],
+    },
+    {
+      key: 'tools', title: 'Tiện ích lớp học', icon: '🧰', items: [
+        { key: 'refresh', label: 'Làm mới dữ liệu', icon: '🔄', keywords: 'tai lai lam moi', onSelect: () => { fetchData(); pushToast({ tone: 'indigo', title: 'Đang làm mới dữ liệu...' }); } },
+        { key: 'copycode', label: 'Copy mã lớp cho học sinh', icon: '🔑', keywords: 'ma lop dang nhap hoc sinh', onSelect: () => { if (teacher.class_code) copyText(teacher.class_code).then(() => pushToast({ tone: 'emerald', title: `Đã copy mã lớp ${teacher.class_code}` })); } },
+        { key: 'top', label: 'Lên đầu trang', icon: '⬆️', keywords: 'dau trang', onSelect: () => window.scrollTo({ top: 0, behavior: 'smooth' }) },
+      ],
+    },
+  ];
+
   return (
-    <div className="p-6 max-w-7xl mx-auto space-y-6 text-xs font-sans">
-      <div className="bg-white p-6 rounded-2xl border shadow-sm flex justify-between items-center flex-wrap gap-4">
+    <div style={{ background: '#F3F5F8', minHeight: '100vh' }}>
+    <div className="p-4 sm:p-6 max-w-7xl mx-auto space-y-6 text-xs font-sans">
+      <ToastStack toasts={toasts} onDismiss={dismissToast} />
+
+      <div className="flex justify-between items-end flex-wrap gap-2">
         <div>
-          <h1 className="text-xl font-bold text-slate-800">Bảng Quản Lý Lớp Chủ Nhiệm - {teacher.full_name}</h1>
-          <p className="text-slate-500 mt-0.5">Trường: {teacher.school || 'THPT'} | Quản lý riêng danh sách học sinh</p>
+          <h1 className="text-xl font-extrabold" style={{ color: '#1E293B' }}>Lớp Chủ Nhiệm — {teacher.full_name}</h1>
+          <p className="text-slate-500 mt-0.5">Trường: {teacher.school || 'THPT'}</p>
           {teacher.class_code && (
             <p className="mt-1 text-slate-600">Mã Lớp cho học sinh đăng nhập: <strong className="font-mono text-indigo-700 bg-indigo-50 px-2 py-0.5 rounded">{teacher.class_code}</strong></p>
           )}
         </div>
-        <div className="flex gap-2 flex-wrap">
-          <button onClick={() => setActiveTab('students')} className={`px-4 py-2 rounded-xl font-bold transition ${activeTab === 'students' ? 'bg-indigo-600 text-white shadow' : 'bg-slate-100'}`}>👨‍🎓 Danh Sách Học Sinh</button>
-          <button onClick={() => setActiveTab('groups')} className={`px-4 py-2 rounded-xl font-bold transition ${activeTab === 'groups' ? 'bg-indigo-600 text-white shadow' : 'bg-slate-100'}`}>🗂️ Phân Chia Tổ & Ban Cán Sự</button>
-          <button onClick={() => setActiveTab('fees')} className={`px-4 py-2 rounded-xl font-bold transition ${activeTab === 'fees' ? 'bg-indigo-600 text-white shadow' : 'bg-slate-100'}`}>💰 Quản Lý Khoản Thu</button>
-          <button onClick={() => setActiveTab('reports')} className={`px-4 py-2 rounded-xl font-bold transition ${activeTab === 'reports' ? 'bg-indigo-600 text-white shadow' : 'bg-slate-100'}`}>📊 Thi Đua & Báo Cáo</button>
-          <button onClick={() => setActiveTab('rules')} className={`px-4 py-2 rounded-xl font-bold transition ${activeTab === 'rules' ? 'bg-indigo-600 text-white shadow' : 'bg-slate-100'}`}>📖 Nội Quy Thi Đua</button>
-          <button onClick={() => setActiveTab('announcements')} className={`px-4 py-2 rounded-xl font-bold transition ${activeTab === 'announcements' ? 'bg-indigo-600 text-white shadow' : 'bg-slate-100'}`}>📢 Thông Báo & Dặn Dò</button>
-          <button onClick={() => { setActiveTab('oral'); setOralTabOpened(true); }} className={`px-4 py-2 rounded-xl font-bold transition ${activeTab === 'oral' ? 'bg-indigo-600 text-white shadow' : 'bg-slate-100'}`}>📝 Điểm Kiểm Tra Miệng</button>
-        </div>
       </div>
+
+      {(pendingParentNotices.length > 0 || unreadParentCount > 0) && (
+        <div className="flex gap-2 flex-wrap">
+          {pendingParentNotices.length > 0 && (
+            <button onClick={openTab('reports', 'records-log')} className="bg-rose-50 border border-rose-300 text-rose-800 rounded-2xl px-4 py-2.5 font-bold hover:bg-rose-100">
+              🔴 {pendingParentNotices.length} vi phạm (7 ngày qua) chưa báo phụ huynh — bấm để xem
+            </button>
+          )}
+          {unreadParentCount > 0 && (
+            <button onClick={openTab('parent_messages')} className="bg-indigo-50 border border-indigo-300 text-indigo-800 rounded-2xl px-4 py-2.5 font-bold hover:bg-indigo-100">
+              💬 {unreadParentCount} tin nhắn phụ huynh chưa đọc
+            </button>
+          )}
+        </div>
+      )}
+
+      <NeoDashboardNav groups={navGroups} activeLabel={TAB_LABELS[activeTab]} />
+
+      <div id="dashboard-content" />
 
       {activeTab === 'students' && (
         <div className="space-y-6">
@@ -3378,6 +3624,8 @@ function TeacherDashboard({ teacher }: { teacher: Teacher }) {
               <button onClick={handleExportStudents} className="bg-emerald-600 hover:bg-emerald-700 text-white px-4 py-2 rounded-xl font-bold shadow">📥 Xuất Excel</button>
             </div>
           </div>
+
+          <div id="parent-phone-import"><ParentPhoneImportPanel students={students} onSaved={fetchData} /></div>
 
           <div className="bg-white p-5 rounded-2xl border shadow-sm">
             <h2 className="font-bold text-slate-800 text-sm mb-3">Thêm Học Sinh Mới Vào Lớp (Thủ công)</h2>
@@ -3402,6 +3650,7 @@ function TeacherDashboard({ teacher }: { teacher: Teacher }) {
                   <th className="p-3 border-r">Họ và Tên</th>
                   <th className="p-3 border-r text-center">Ngày Sinh</th>
                   <th className="p-3 border-r text-center">Chức Vụ</th>
+                  <th className="p-3 border-r">SĐT Phụ Huynh</th>
                   <th className="p-3 border-r text-center">Khảo Sát Đầu Năm</th>
                   <th className="p-3 text-center">Thao Tác</th>
                 </tr>
@@ -3421,6 +3670,12 @@ function TeacherDashboard({ teacher }: { teacher: Teacher }) {
                       >
                         {getRoleOptions(s.class_role).map(role => <option key={role} value={role}>{role}</option>)}
                       </select>
+                    </td>
+                    <td className="p-2 border-r">
+                      <ParentPhoneCell
+                        student={s}
+                        onSaved={(id, phone, name) => setStudents(prev => prev.map(x => (x.id === id ? { ...x, parent_phone: phone, parent_name: name } : x)))}
+                      />
                     </td>
                     <td className="p-3 border-r text-center">
                       {(s.survey_completed || hasSharingInfo(s.survey_info)) ? (
@@ -3650,9 +3905,9 @@ function TeacherDashboard({ teacher }: { teacher: Teacher }) {
 
       {activeTab === 'reports' && (
         <div className="space-y-6">
-          <div className="bg-white p-5 rounded-2xl border shadow-sm space-y-3">
+          <div id="records-log" className="bg-white p-5 rounded-2xl border shadow-sm space-y-3">
             <div className="flex justify-between items-center flex-wrap gap-3">
-              <h2 className="font-bold text-slate-800 text-sm">Nhật Ký Vi Phạm / Khen Thưởng Toàn Lớp (Lớp trưởng & Tổ trưởng nhập)</h2>
+              <h2 className="font-bold text-slate-800 text-sm">Nhật Ký Vi Phạm / Khen Thưởng Toàn Lớp (Lớp trưởng & Tổ trưởng nhập — GVCN duyệt, sửa, xóa)</h2>
               <div className="flex gap-2 items-center">
                 <select value={selectedWeek} onChange={e => setSelectedWeek(e.target.value)} className="p-2 border rounded-xl">
                   <option value="all">Tất cả các tuần</option>
@@ -3675,7 +3930,9 @@ function TeacherDashboard({ teacher }: { teacher: Teacher }) {
                     <th className="p-2 border-r">Loại</th>
                     <th className="p-2 border-r">Nội dung vi phạm / khen thưởng</th>
                     <th className="p-2 border-r text-center">Điểm</th>
-                    <th className="p-2">Người ghi</th>
+                    <th className="p-2 border-r">Người ghi</th>
+                    <th className="p-2 border-r text-center">Báo Phụ Huynh</th>
+                    <th className="p-2 text-center">Duyệt</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y">
@@ -3697,7 +3954,34 @@ function TeacherDashboard({ teacher }: { teacher: Teacher }) {
                           <td className={`p-2 border-r text-center font-bold ${r.type === 'violation' ? 'text-rose-600' : 'text-emerald-600'}`}>
                             {r.type === 'violation' ? `-${r.points}` : `+${r.points}`}
                           </td>
-                          <td className="p-2 text-slate-500">{r.recorded_by || 'Lớp trưởng'}</td>
+                          <td className="p-2 border-r text-slate-500">{r.recorded_by || 'Lớp trưởng'}</td>
+                          <td className="p-2 border-r text-center whitespace-nowrap">
+                            {r.type === 'violation' ? (
+                              <div className="flex items-center justify-center gap-1.5">
+                                <button
+                                  onClick={() => handleSetParentNotified(r.id, !r.parent_notified_at)}
+                                  title={r.parent_notified_at ? `Đã báo lúc ${new Date(r.parent_notified_at).toLocaleString('vi-VN')} — bấm để đặt lại "Chưa báo"` : 'Bấm để đánh dấu đã báo (nếu cô báo bằng cách khác)'}
+                                  className={`px-2 py-0.5 rounded-full font-bold text-[10px] ${r.parent_notified_at ? 'bg-emerald-100 text-emerald-800' : 'bg-rose-100 text-rose-800'}`}
+                                >
+                                  {r.parent_notified_at ? '✓ Đã báo PH' : 'Chưa báo PH'}
+                                </button>
+                                <button
+                                  onClick={() => handleSendZaloParent(r)}
+                                  disabled={!st}
+                                  title={st?.parent_phone ? `Zalo ${st.parent_phone}` : 'Chưa có SĐT phụ huynh'}
+                                  className={`px-2 py-1 rounded-lg font-bold text-[10px] text-white ${st?.parent_phone ? 'bg-sky-600 hover:bg-sky-700' : 'bg-slate-300 cursor-not-allowed'}`}
+                                >
+                                  Nhắn Zalo PH
+                                </button>
+                              </div>
+                            ) : (
+                              <span className="text-slate-300">—</span>
+                            )}
+                          </td>
+                          <td className="p-2 text-center whitespace-nowrap">
+                            <button onClick={() => handleTeacherEditRecord(r)} className="bg-indigo-50 text-indigo-700 border border-indigo-200 px-2 py-0.5 rounded-lg font-bold mr-1">Sửa</button>
+                            <button onClick={() => handleTeacherDeleteRecord(r)} className="bg-rose-50 text-rose-700 border border-rose-200 px-2 py-0.5 rounded-lg font-bold">Xóa</button>
+                          </td>
                         </tr>
                       );
                     })}
@@ -3707,12 +3991,12 @@ function TeacherDashboard({ teacher }: { teacher: Teacher }) {
             </div>
           </div>
 
-          <div className="bg-white p-5 rounded-2xl border shadow-sm space-y-3">
+          <div id="group-scores" className="bg-white p-5 rounded-2xl border shadow-sm space-y-3">
             <h2 className="font-bold text-slate-800 text-sm flex items-center gap-2"><Trophy className="w-4 h-4 text-amber-500" /> Bảng Thi Đua Các Tổ Theo Từng Tuần (Lớp trưởng báo cáo)</h2>
             <GroupScoresTable scores={groupWeeklyScores} />
           </div>
 
-          <div className="bg-white p-5 rounded-2xl border shadow-sm space-y-3">
+          <div id="conduct-table" className="bg-white p-5 rounded-2xl border shadow-sm space-y-3">
             <h2 className="font-bold text-slate-800 text-sm">Bảng Điểm Rèn Luyện Tổng Hợp (Bảng Kiểm Điểm)</h2>
             <div className="overflow-x-auto">
               <table className="w-full text-left border-collapse">
@@ -3723,7 +4007,8 @@ function TeacherDashboard({ teacher }: { teacher: Teacher }) {
                     <th className="p-2 border-r text-center">Tổ</th>
                     <th className="p-2 border-r text-center">Tổng Trừ</th>
                     <th className="p-2 border-r text-center">Tổng Cộng</th>
-                    <th className="p-2 text-center">Điểm Hiện Tại</th>
+                    <th className="p-2 border-r text-center">Điểm Hiện Tại</th>
+                    <th className="p-2 text-center">Zalo PH (tuần {currentWeek})</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y">
@@ -3738,7 +4023,19 @@ function TeacherDashboard({ teacher }: { teacher: Teacher }) {
                         <td className="p-2 border-r text-center">{s.group_number || 1}</td>
                         <td className="p-2 border-r text-center text-rose-600 font-bold">-{ded}</td>
                         <td className="p-2 border-r text-center text-emerald-600 font-bold">+{bonus}</td>
-                        <td className="p-2 text-center font-black text-indigo-700">{100 - ded + bonus}</td>
+                        <td className="p-2 border-r text-center font-black text-indigo-700">{100 - ded + bonus}</td>
+                        <td className="p-2 text-center">
+                          {recs.some(r => Number(r.week_number) === currentWeek) ? (
+                            <button
+                              onClick={() => handleSendZaloSummary(s.id, currentWeek)}
+                              disabled={!s.parent_phone}
+                              title={s.parent_phone ? `Gửi tổng hợp tuần ${currentWeek} qua Zalo ${s.parent_phone}` : 'Chưa có SĐT phụ huynh'}
+                              className={`px-2 py-1 rounded-lg font-bold text-[10px] text-white ${s.parent_phone ? 'bg-sky-600 hover:bg-sky-700' : 'bg-slate-300 cursor-not-allowed'}`}
+                            >
+                              Nhắn Zalo PH
+                            </button>
+                          ) : <span className="text-slate-300">—</span>}
+                        </td>
                       </tr>
                     );
                   })}
@@ -3747,7 +4044,7 @@ function TeacherDashboard({ teacher }: { teacher: Teacher }) {
             </div>
           </div>
 
-          <div className="bg-white p-5 rounded-2xl border shadow-sm space-y-3">
+          <div id="unpaid-fees" className="bg-white p-5 rounded-2xl border shadow-sm space-y-3">
             <div className="flex justify-between items-center flex-wrap gap-3">
               <h2 className="font-bold text-slate-800 text-sm">Danh Sách Chưa Nộp Khoản Thu</h2>
               <div className="flex gap-2 items-center">
@@ -3800,6 +4097,24 @@ function TeacherDashboard({ teacher }: { teacher: Teacher }) {
       {oralTabOpened && (
         <div className={activeTab === 'oral' ? '' : 'hidden'}>
           <OralScoresTab teacher={teacher} />
+        </div>
+      )}
+
+      {activeTab === 'parent_messages' && (
+        <ParentMessagesTab teacher={teacher} students={students} />
+      )}
+
+      {activeTab === 'discipline' && (
+        <div className="grid grid-cols-1 lg:grid-cols-[1.4fr_1fr] gap-6 items-start">
+          <ViolationMultiplierForm
+            students={students}
+            records={studentRecords}
+            mode="teacher"
+            teacherId={teacher.id}
+            defaultWeek={currentWeek}
+            onSaved={fetchData}
+          />
+          <ViolationCatalogEditor teacherId={teacher.id} />
         </div>
       )}
 
@@ -4018,6 +4333,7 @@ function TeacherDashboard({ teacher }: { teacher: Teacher }) {
           </div>
         </div>
       )}
+    </div>
     </div>
   );
 }
